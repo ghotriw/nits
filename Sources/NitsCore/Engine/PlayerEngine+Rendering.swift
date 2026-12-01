@@ -93,6 +93,10 @@ extension PlayerEngine {
             updateDisplayLinkFrameRate()
             return
         }
+        // The old link goes first: a tick of it would otherwise present the next frame while the one below is drawn
+        // here, which could land after it. Only a tick already under way is left, which reads the suspension below
+        // before it pops (most of a tick is before that).
+        displayLink?.invalidate()
         // Only for a link that was made: without one the old link stays, and the next change of visibility tries again.
         displayLinkHostHidden = isHidden
         let suspendsPresentation = isHidden && !isPictureInPictureActive
@@ -106,10 +110,9 @@ extension PlayerEngine {
         // the clock). Its curve is its own (`restartsSmoothing`), not one smoothed from the scene before hiding.
         if wasSuspended, !suspendsPresentation {
             // Playing, the tick has kept the last frame popped at the clock: drawn as is, without taking frames off
-            // the queue from here while the tick does.
+            // the queue from here.
             renderCurrentFrame(at: isPlaying ? .invalid : nil)
         }
-        displayLink?.invalidate()
         link.add(to: DisplayLinkThread.shared.runLoop, forMode: .default)
         link.isPaused = !isPlaying
         self.displayLink = link
