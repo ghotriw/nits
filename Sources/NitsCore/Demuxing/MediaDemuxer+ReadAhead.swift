@@ -223,7 +223,26 @@ extension MediaDemuxer {
         if videoQueue.byteCount + audioQueue.byteCount >= readAheadLimits.bytes { return true }
         let hasPicture = hasVideo && !isVideoDropped
         if (hasPicture && videoQueue.isEmpty) || (audioStreamIndex >= 0 && audioQueue.isEmpty) { return false }
-        return readAheadState.withLock { $0 } - consumedSeconds >= readAheadLimits.seconds
+        return queuedAheadSeconds(hasPicture: hasPicture) >= readAheadLimits.seconds
+    }
+
+    /// Seconds of media read ahead of playback, on the stream playback follows (`consumedSeconds`). Once its queue has
+    /// seen a break of the timestamps (a discontinuity: they start again from about zero), the timeline's seconds no
+    /// longer measure it: across the break the furthest point read (`readAheadState`) is the older timeline's while
+    /// playback is on the newer one, and the read-ahead counted itself full and read only into an empty queue until the
+    /// new timeline passed the old. The packets queued ahead of the cursor measure it then, whatever timeline each is on:
+    /// pictures by the frame rate, sound by a packet's duration. Behind `queueLock`.
+    private func queuedAheadSeconds(hasPicture: Bool) -> Double {
+        if hasPicture, videoQueue.breakCount > 0, nominalFrameDuration > 0 {
+            return Double(videoQueue.count) * nominalFrameDuration
+        }
+        if !hasPicture, audioQueue.breakCount > 0, audioTimebase.num > 0, audioTimebase.den > 0,
+            let next = audioQueue.peekAt(audioQueue.readIndex), next.duration > 0
+        {
+            return Double(audioQueue.count) * Double(next.duration) * Double(audioTimebase.num)
+                / Double(audioTimebase.den)
+        }
+        return readAheadState.withLock { $0 } - consumedSeconds
     }
 
     /// Prunes audio history to align with the earliest retained video keyframe minus audio delay,

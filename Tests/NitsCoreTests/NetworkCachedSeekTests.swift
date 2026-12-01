@@ -592,12 +592,25 @@ struct NetworkCachedSeekTests {
             let audio = demuxer.audioQueue
             let videoDone = video.breakCount > 0 && video.readIndex >= video.searchFloor + count
             let audioDone = audio.breakCount > 0 && audio.readIndex >= audio.searchFloor + count
-            if videoDone && audioDone { return }
+            if videoDone && audioDone { break }
             var progressed = false
             if !videoDone, demuxer.nextVideoSample() != nil { progressed = true }
             if !audioDone, demuxer.nextAudioPacket() != nil { progressed = true }
             if !progressed { Thread.sleep(forTimeInterval: 0.01) }
         }
+        // Taken as fast as read, the queues hold little ahead of the cursors: the read-ahead, which stays `seconds` ahead,
+        // has both streams of the new timeline read past 0.45 s soon after (the sound comes later in the file). The
+        // seeks of the tests are within that; asked at once, they raced the read-ahead.
+        func readPast(_ seconds: Double) -> Bool {
+            demuxer.queueLock.lock()
+            defer { demuxer.queueLock.unlock() }
+            let video = demuxer.videoQueue.maxPacketEndPTS
+            let audio = demuxer.audioQueue.maxPacketEndPTS
+            guard video != Int64.min, audio != Int64.min else { return false }
+            return Double(video) * Double(demuxer.timebase.num) / Double(demuxer.timebase.den) >= seconds
+                && Double(audio) * Double(demuxer.audioTimebase.num) / Double(demuxer.audioTimebase.den) >= seconds
+        }
+        while !readPast(0.45), ContinuousClock.now < deadline { Thread.sleep(forTimeInterval: 0.01) }
     }
 
     @Test("A discontinuity moves the start of both timelines, and a cursor before it refuses the cache")
@@ -606,13 +619,15 @@ struct NetworkCachedSeekTests {
         guard let (demuxer, server) = try Self.openDiscontinuity(seconds: 2, waitForBreak: false) else { return }
         defer { server.stop() }
 
-        // Take 2.2 s: the read-ahead then goes on to 4.2 s, across the break, while the cursor stays well before it.
+        // Take 2.6 s: the read-ahead then goes on to 4.6 s of video, across the break, while the cursor stays well before
+        // it. The sound comes in the file up to a third of a second behind the pictures (one PES of AAC frames), so the
+        // video goes that much past the break for the sound to reach it too.
         let deadline = ContinuousClock.now + .seconds(10)
-        while demuxer.consumedSeconds < 2.2, ContinuousClock.now < deadline {
+        while demuxer.consumedSeconds < 2.6, ContinuousClock.now < deadline {
             if demuxer.nextVideoSample() == nil { Thread.sleep(forTimeInterval: 0.01) }
         }
         while let packet = demuxer.nextAudioPacket(),
-            Double(packet.pts) * Double(demuxer.audioTimebase.num) / Double(demuxer.audioTimebase.den) < 2.2
+            Double(packet.pts) * Double(demuxer.audioTimebase.num) / Double(demuxer.audioTimebase.den) < 2.6
         {}
         while demuxer.audioQueue.breakCount == 0 || demuxer.videoQueue.breakCount == 0, ContinuousClock.now < deadline {
             Thread.sleep(forTimeInterval: 0.02)

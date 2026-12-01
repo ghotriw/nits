@@ -561,6 +561,11 @@ package final class SegmentReader {
             if duration <= 0, frameSize > 0, sampleRate > 0 {
                 duration = av_rescale_q(
                     Int64(frameSize), AVRational(num: 1, den: sampleRate), stream.pointee.time_base)
+                // The packet carries it too, as FFmpeg's analysis would have given it (`compute_pkt_fields`): the
+                // demuxer's queue takes a packet's duration as the leeway of a sound that goes back, and the frame or so
+                // by which a segment's sound overlaps the one before (AAC frames do not end on its boundary) would
+                // otherwise be a break of the timeline, which the packet cache refuses to seek across.
+                packet.duration = duration
             }
             let start = packet.pts != Int64.min ? packet.pts : packet.dts
             if start != Int64.min, duration > 0 {
