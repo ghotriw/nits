@@ -971,6 +971,14 @@ deliver them, which deadlocked for 15 s with a main-queue listener.
 `CVDisplayLink`, it follows the window across screens, tracks ProMotion/VRR, and needs no
 `Unmanaged` C callbacks. Lifecycle: `isPaused` / `invalidate()`.
 
+A view's link stops while its window cannot be seen (⌘H, minimized, another Space, wholly covered). Nothing then takes
+frames off the queue: the feeder waits at its high water, the demuxer stops at a full video packet queue, and the sound
+ran dry within seconds. So the host view reports its occlusion (`videoHostVisibilityDidChange()`), and while it cannot be
+seen the engine runs the screen's link, as it does for PiP: frames are still picked by the clock, but not presented
+(`isPresentationSuspended`, unless PiP mirrors the layer). This is mpv's behaviour (it skips rendering an occluded window,
+its frames go on by the clock) and KSPlayer's (a `CVDisplayLink`, which is the display's, not the window's); the picture
+is decoded on, which the iOS background (`hostDidEnterBackground`) instead drops.
+
 The links are created and configured on the main thread but fire on the run loop of a dedicated thread
 (`DisplayLinkThread`). On the main run loop every UI stall became a skipped tick and a dropped frame:
 SwiftUI redrawing the window waits synchronously for WindowServer (a repeating symbol animation alone

@@ -56,7 +56,16 @@
             NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
             NotificationCenter.default.removeObserver(
                 self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            NotificationCenter.default.removeObserver(
+                self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
             if let window {
+                // Hidden (⌘H), minimized, on another Space or covered: the view's link stops ticking there.
+                NotificationCenter.default.addObserver(
+                    self,
+                    selector: #selector(windowDidChangeOcclusionState(_:)),
+                    name: NSWindow.didChangeOcclusionStateNotification,
+                    object: window
+                )
                 NotificationCenter.default.addObserver(
                     self,
                     selector: #selector(windowDidChangeScreen(_:)),
@@ -85,6 +94,10 @@
 
         @objc private func screenParametersDidChange(_ notification: Notification) {
             engine.videoHostScreenDidChange()
+        }
+
+        @objc private func windowDidChangeOcclusionState(_ notification: Notification) {
+            engine.videoHostVisibilityDidChange()
         }
 
         public override func viewDidChangeBackingProperties() {
@@ -172,9 +185,13 @@
             if immediately { layoutSubtreeIfNeeded() }
         }
 
+        public var isVisible: Bool {
+            window?.occlusionState.contains(.visible) ?? true
+        }
+
         public var visibilityDescription: String {
-            guard let window else { return "none" }
-            return window.occlusionState.contains(.visible) ? "visible" : "occluded"
+            guard window != nil else { return "none" }
+            return isVisible ? "visible" : "occluded"
         }
     }
 #endif

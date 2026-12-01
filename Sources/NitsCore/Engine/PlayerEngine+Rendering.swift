@@ -60,14 +60,29 @@ extension PlayerEngine {
         videoHost.setNeedsVideoLayout(immediately: false)
     }
 
-    /// Replaces the display link with one for the host view, or for its screen while PiP is active: a view-based link
-    /// stops when its window is hidden, which PiP usually does.
+    /// The host view's window can be seen again, or no longer (`VideoHost.isVisible`): the link follows the screen
+    /// while it cannot. `VideoHost`s call it.
+    public func videoHostVisibilityDidChange() {
+        // In the background the link is gone on purpose (`hostDidEnterBackground`), and made again on the way back.
+        guard !isHostInBackground, displayLink != nil else { return }
+        let isHidden = !(videoHost?.isVisible ?? true)
+        guard isHidden != displayLinkHostHidden else { return }
+        recreateDisplayLink()
+    }
+
+    /// Replaces the display link with one for the host view, or for its screen while PiP is active or the view's
+    /// window cannot be seen: a view-based link stops when its window is hidden (⌘H, minimized, another Space, wholly
+    /// covered; PiP usually hides it too). Stopped, nothing would take frames off the queue: the video feeder would
+    /// wait at its high water, the demuxer stop at a full video packet queue, and the sound run dry within seconds.
+    /// The screen's link goes on picking frames by the clock; while the window cannot be seen (and no PiP mirrors the
+    /// layer) they are not presented (`isPresentationSuspended`), as mpv does not render an occluded window.
     func recreateDisplayLink() {
         let target = displayLinkTarget ?? DisplayLinkTarget(engine: self)
         self.displayLinkTarget = target
         let selector = #selector(DisplayLinkTarget.onTick(_:))
+        let isHidden = !(videoHost?.isVisible ?? true)
         let newLink: CADisplayLink?
-        if isPictureInPictureActive {
+        if isPictureInPictureActive || isHidden {
             newLink =
                 videoHost?.makeScreenDisplayLink(target: target, selector: selector)
                 ?? PlatformScreen.makeMainDisplayLink(target: target, selector: selector)
@@ -78,12 +93,30 @@ extension PlayerEngine {
             updateDisplayLinkFrameRate()
             return
         }
+        // Only for a link that was made: without one the old link stays, and the next change of visibility tries again.
+        displayLinkHostHidden = isHidden
+        let suspendsPresentation = isHidden && !isPictureInPictureActive
+        let wasSuspended = isPresentationSuspended.withLock { state in
+            defer { state = suspendsPresentation }
+            return state
+        }
+        // Nothing was drawn while suspended: the layer still shows the frame from before (to the window seen again, or
+        // to PiP mirroring it). The frame at the clock is drawn here, paused (the link does not tick) and playing alike
+        // (the next tick draws only a frame that comes due: none for a cover or a still, none while buffering holds
+        // the clock). Its curve is its own (`restartsSmoothing`), not one smoothed from the scene before hiding.
+        if wasSuspended, !suspendsPresentation {
+            // Playing, the tick has kept the last frame popped at the clock: drawn as is, without taking frames off
+            // the queue from here while the tick does.
+            renderCurrentFrame(at: isPlaying ? .invalid : nil)
+        }
         displayLink?.invalidate()
         link.add(to: DisplayLinkThread.shared.runLoop, forMode: .default)
         link.isPaused = !isPlaying
         self.displayLink = link
         displayLinkScreen = videoHost?.screenIdentity
-        AppLog.debug(.video, "Display link follows \(isPictureInPictureActive ? "screen (PiP)" : "host view")")
+        let follows =
+            isPictureInPictureActive ? "screen (PiP)" : isHidden ? "screen (host window hidden)" : "host view"
+        AppLog.debug(.video, "Display link follows \(follows)")
         updateDisplayLinkFrameRate()
     }
 
@@ -275,7 +308,12 @@ extension PlayerEngine {
             defer { state.lastClockSeconds = clockNow.seconds }
             return clockNow.seconds != state.lastClockSeconds
         }
-        recordTickTiming(tickStart: tickStart, clockRead: now - clockReadStart, clockAdvanced: clockAdvanced)
+        // Ticks that present nothing are left out of the link's diagnostics: back on screen, the gap since the last one
+        // counted starts them over (`recordTickTiming`), instead of a frame "held" for the whole time hidden.
+        let isSuspended = isPresentationSuspended.withLock { $0 }
+        if !isSuspended {
+            recordTickTiming(tickStart: tickStart, clockRead: now - clockReadStart, clockAdvanced: clockAdvanced)
+        }
 
         // Pick frames for the clock at the target vsync, not at callback time. The callback runs on the main run
         // loop and its latency varies by milliseconds (UI work, cursor moves, ProMotion rate changes); sampling the
@@ -300,7 +338,9 @@ extension PlayerEngine {
         }
         let currentSyncTime = CMTime(seconds: pickSeconds, preferredTimescale: 1_000_000)
 
-        frameCadenceLock.withLock { $0.recordTick(targetTimestamp: targetTimestamp, tickInterval: tickInterval) }
+        if !isSuspended {
+            frameCadenceLock.withLock { $0.recordTick(targetTimestamp: targetTimestamp, tickInterval: tickInterval) }
+        }
         let droppedBefore = frameQueue.pipelineDroppedFramesCount
         let vsyncIntervalMs = tickDiagnosticsLock.withLock { state -> Double in
             defer { state.lastTargetTimestamp = targetTimestamp }
@@ -341,7 +381,9 @@ extension PlayerEngine {
 
             let mode = activeRenderMode
             let renderStart = CACurrentMediaTime()
-            if mode == .metalToneMap {
+            if isSuspended {
+                // Nobody sees it; a Metal drawable might not even be handed out for a window that cannot be seen.
+            } else if mode == .metalToneMap {
                 let toneMapMode = toneMapping.applyFrame(
                     hdrMetadata: popped.hdrMetadata, pixelBuffer: popped.pixelBuffer)
                 let cadence = frameCadenceLock
@@ -401,13 +443,16 @@ extension PlayerEngine {
                     }
                 }
             }
-            recordFrameCadence(
-                popped, syncTime: currentSyncTime, targetTimestamp: targetTimestamp, tickInterval: tickInterval,
-                frameDuration: frameDuration, playbackRate: currentRate, clockRunning: clockRate != 0,
-                renderCall: CACurrentMediaTime() - renderStart)
-            recordPopTiming(
-                pts: popped.pts, targetTimestamp: targetTimestamp, tickInterval: tickInterval,
-                frameDuration: frameDuration, playbackRate: currentRate, clockSeconds: currentSyncTime.seconds)
+            // Frames nobody saw say nothing of the cadence on screen.
+            if !isSuspended {
+                recordFrameCadence(
+                    popped, syncTime: currentSyncTime, targetTimestamp: targetTimestamp, tickInterval: tickInterval,
+                    frameDuration: frameDuration, playbackRate: currentRate, clockRunning: clockRate != 0,
+                    renderCall: CACurrentMediaTime() - renderStart)
+                recordPopTiming(
+                    pts: popped.pts, targetTimestamp: targetTimestamp, tickInterval: tickInterval,
+                    frameDuration: frameDuration, playbackRate: currentRate, clockSeconds: currentSyncTime.seconds)
+            }
         } else if frameQueue.count == 0 {
             tickDiagnosticsLock.withLock { $0.sincePop.emptyQueueTicks += 1 }
         }
@@ -514,6 +559,8 @@ extension PlayerEngine {
             _ = frameQueue.getLatestFrame(forSyncTime: currentSyncTime)
         }
         guard let frame = frameQueue.getLastRenderedFrame() else { return }
+        // Becoming visible draws it (`videoHostVisibilityDidChange`).
+        guard !isPresentationSuspended.withLock({ $0 }) else { return }
         if activeRenderMode == .metalToneMap {
             // The frame's own curve, from its L1 as is: tone mapping may have last resolved another frame's (under
             // `.system` none), so there is no playback to smooth from.
@@ -545,6 +592,8 @@ extension PlayerEngine {
         restartsSmoothing: Bool = false
     ) {
         frameQueue.setLastRendered(buffer: pixelBuffer, pts: pts, hdrMetadata: hdrMetadata)
+        // Not into a window that cannot be seen; becoming visible draws the last one (`videoHostVisibilityDidChange`).
+        guard !isPresentationSuspended.withLock({ $0 }) else { return }
         if activeRenderMode == .metalToneMap {
             _ = toneMapping.applyFrame(
                 hdrMetadata: hdrMetadata, pixelBuffer: pixelBuffer, restartsSmoothing: restartsSmoothing)

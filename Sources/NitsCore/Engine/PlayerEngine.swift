@@ -678,6 +678,12 @@ public final class PlayerEngine: PlayerEngineProtocol {
     var displayLink: CADisplayLink?
     /// `VideoHost.screenIdentity` when `displayLink` was made: a link for a screen the host has left is replaced.
     var displayLinkScreen: AnyHashable?
+    /// The host view could not be seen when `displayLink` was made, so it follows the screen (`recreateDisplayLink`).
+    @ObservationIgnored
+    var displayLinkHostHidden = false
+    /// The tick picks frames by the clock but presents none: the host view cannot be seen and no PiP mirrors the layer.
+    @ObservationIgnored
+    let isPresentationSuspended = OSAllocatedUnfairLock(initialState: false)
     /// The content frame duration the display-link rate was last logged for: a load that changes the content (not the rate)
     /// is still logged once, for judging a 24 fps file on a ProMotion screen.
     @ObservationIgnored
